@@ -6,6 +6,7 @@
 //!   apn_node claim-code             Show the claim code for the Dashboard
 //!   apn_node identity show-phrase   Show the recovery phrase
 //!   apn_node identity import        Replace the identity (phrase read from stdin)
+//!   apn_node link <...>             Encrypted messages between paired nodes
 //!
 //! The recovery phrase is shown once, when the identity is created, and only
 //! on an interactive terminal. It is never printed on a normal start.
@@ -20,7 +21,7 @@ use alpha_protocol_core::{
     claim::{self, ClaimRecord},
     heartbeat::{Capabilities, Hardware, Heartbeat, HEARTBEAT_INTERVAL_SECS},
     identity::NodeIdentity,
-    identity_storage,
+    identity_storage, link,
     relay::{subjects, NatsRelay, RelayConfig, RelayEvent},
     status::{self, NodeStatus, RelayState},
 };
@@ -67,6 +68,10 @@ async fn main() -> anyhow::Result<()> {
         Some("status") => {
             init_logging("warn");
             return status_command();
+        }
+        Some("link") => {
+            init_logging("warn,async_nats=error");
+            return link_command(&args[2..]).await;
         }
         Some("run") => {
             args.remove(1);
@@ -212,6 +217,14 @@ async fn run(opts: RunOptions) -> anyhow::Result<()> {
     // background. A relay that is down does not stop the node from starting.
     relay.connect().await?;
 
+    // Encrypted link inbox. The subscription is kept across reconnects by the
+    // client. Peers are re-read for every message so `apn_node link add`
+    // takes effect without a restart.
+    let link_subject = link::inbox_subject(&node_id);
+    let mut link_sub = relay.subscribe(&link_subject).await?;
+    let mut link_replay = link::ReplayGuard::default();
+    tracing::info!("Link inbox: {}", link_subject);
+
     let mut ticker = tokio::time::interval(Duration::from_secs(opts.heartbeat_interval));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // the first tick fires at once; the connect event sends the first message
@@ -267,6 +280,9 @@ async fn run(opts: RunOptions) -> anyhow::Result<()> {
                 node_status.updated_at = now_unix();
                 save_status(&node_status);
             }
+            Some(msg) = futures::StreamExt::next(&mut link_sub) => {
+                handle_link_message(&identity, &mut link_replay, &msg.payload);
+            }
             _ = &mut shutdown => {
                 tracing::info!("Shutting down");
                 break;
@@ -277,6 +293,149 @@ async fn run(opts: RunOptions) -> anyhow::Result<()> {
     let _ = relay.disconnect().await;
     node_status.set_relay_state(RelayState::Stopped, now_unix());
     save_status(&node_status);
+    Ok(())
+}
+
+fn handle_link_message(identity: &NodeIdentity, replay: &mut link::ReplayGuard, raw: &[u8]) {
+    let peers = match link::PeerBook::load() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("Link message dropped: cannot read peers: {:#}", e);
+            return;
+        }
+    };
+    match link::open(identity, &peers, replay, raw, now_unix()) {
+        Ok(opened) => {
+            tracing::info!(
+                "Link message {} from {} ({})",
+                opened.message.kind,
+                opened.from,
+                if opened.from_label.is_empty() {
+                    "-"
+                } else {
+                    &opened.from_label
+                }
+            );
+            if let Err(e) = link::append_inbox(&opened) {
+                tracing::warn!("Could not store link message: {:#}", e);
+            }
+        }
+        Err(e) => tracing::warn!("Link message refused: {}", e),
+    }
+}
+
+async fn link_command(args: &[String]) -> anyhow::Result<()> {
+    let usage = "Usage:\n  \
+        apn_node link key                              This node's pairing line (give it to the peer)\n  \
+        apn_node link add <node_id> <public_key> [label]  Pair with a node\n  \
+        apn_node link remove <node_id>\n  \
+        apn_node link list\n  \
+        apn_node link send <node_id> <text...>         Send an encrypted message\n  \
+        apn_node link inbox [N]                        Last N received messages (default 20)";
+    let need_identity = || -> anyhow::Result<NodeIdentity> {
+        identity_storage::load_identity()?.ok_or_else(|| {
+            anyhow::anyhow!("No identity yet. Start the node once (apn_node run), then try again.")
+        })
+    };
+    match args.first().map(String::as_str) {
+        Some("key") => {
+            println!("{}", link::pairing_line(&need_identity()?));
+        }
+        Some("add") if args.len() >= 3 => {
+            let me = need_identity()?;
+            anyhow::ensure!(args[1] != me.short_id(), "That is this node's own id.");
+            let mut book = link::PeerBook::load()?;
+            book.add(&args[1], &args[2], &args[3..].join(" "), now_unix())?;
+            book.save()?;
+            println!("Paired with {}. It must also add this node:", args[1]);
+            println!("  apn_node link add {}", link::pairing_line(&me));
+        }
+        Some("remove") if args.len() == 2 => {
+            let mut book = link::PeerBook::load()?;
+            anyhow::ensure!(book.remove(&args[1]), "{} is not paired", args[1]);
+            book.save()?;
+            println!("Removed {}", args[1]);
+        }
+        Some("list") => {
+            let book = link::PeerBook::load()?;
+            if book.peers.is_empty() {
+                println!("No paired nodes.");
+            }
+            for p in &book.peers {
+                println!("{}  {}  {}", p.node_id, &p.public_key[..16], p.label);
+            }
+        }
+        Some("send") if args.len() >= 3 => {
+            let identity = need_identity()?;
+            let book = link::PeerBook::load()?;
+            let peer = book.get(&args[1]).ok_or_else(|| {
+                anyhow::anyhow!("{} is not paired (apn_node link add ...)", args[1])
+            })?;
+            let message = link::LinkMessage {
+                kind: "text".into(),
+                body: serde_json::Value::String(args[2..].join(" ")),
+            };
+            let envelope = link::seal(&identity, peer, &message, now_unix())?;
+
+            let (tx, mut rx) = mpsc::unbounded_channel::<RelayEvent>();
+            let mut relay = NatsRelay::new(RelayConfig::from_env(&identity.short_id())?, tx);
+            relay.connect().await?;
+            let connected = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, RelayEvent::Connected) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            anyhow::ensure!(
+                connected,
+                "Could not reach the relay {}",
+                relay.display_url()
+            );
+            relay
+                .publish(
+                    &link::inbox_subject(&peer.node_id),
+                    &serde_json::to_vec(&envelope)?,
+                )
+                .await?;
+            relay.flush().await?;
+            let _ = relay.disconnect().await;
+            println!("Sent to {} (message {})", peer.node_id, envelope.id);
+        }
+        Some("inbox") => {
+            let n: usize = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(20);
+            let path = link::inbox_path()?;
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            for line in &lines[lines.len().saturating_sub(n)..] {
+                match serde_json::from_str::<link::Opened>(line) {
+                    Ok(m) => {
+                        let body = match &m.message.body {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        let who = if m.from_label.is_empty() {
+                            m.from.clone()
+                        } else {
+                            format!("{} ({})", m.from_label, m.from)
+                        };
+                        let when = chrono::DateTime::from_timestamp(m.ts, 0)
+                            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                            .unwrap_or_default();
+                        println!("{}  {}  [{}] {}", when, who, m.message.kind, body);
+                    }
+                    Err(_) => continue,
+                }
+            }
+        }
+        _ => {
+            eprintln!("{}", usage);
+            std::process::exit(2);
+        }
+    }
     Ok(())
 }
 
@@ -566,7 +725,9 @@ fn print_help() {
     println!("  apn_node status                 Node id, relay connection, last heartbeat");
     println!("  apn_node claim-code             Show the claim code for the Dashboard");
     println!("  apn_node identity show-phrase   Show the recovery phrase");
-    println!("  apn_node identity import        Replace the identity (phrase read from stdin)\n");
+    println!("  apn_node identity import        Replace the identity (phrase read from stdin)");
+    println!("  apn_node link <key|add|remove|list|send|inbox>");
+    println!("                                  Encrypted messages between paired nodes\n");
     println!("Options for run:");
     println!("  --relay <URL>                Relay URL (overrides APN_RELAY_URL)");
     println!("  --heartbeat-interval <SECS>  Heartbeat interval in seconds (default: 30)");
