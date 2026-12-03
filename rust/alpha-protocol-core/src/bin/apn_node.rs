@@ -7,6 +7,7 @@
 //!   apn_node identity show-phrase   Show the recovery phrase
 //!   apn_node identity import        Replace the identity (phrase read from stdin)
 //!   apn_node link <...>             Encrypted messages between paired nodes
+//!   apn_node control-token          Token for the local control API (--control)
 //!
 //! The recovery phrase is shown once, when the identity is created, and only
 //! on an interactive terminal. It is never printed on a normal start.
@@ -19,6 +20,7 @@ use std::{
 
 use alpha_protocol_core::{
     claim::{self, ClaimRecord},
+    control,
     heartbeat::{Capabilities, Hardware, Heartbeat, HEARTBEAT_INTERVAL_SECS},
     identity::NodeIdentity,
     identity_storage, link,
@@ -38,6 +40,7 @@ struct RunOptions {
     /// hardware details. Off by default.
     share_hardware: bool,
     capabilities: Capabilities,
+    control_addr: Option<std::net::SocketAddr>,
 }
 
 fn env_flag(name: &str) -> bool {
@@ -69,6 +72,11 @@ async fn main() -> anyhow::Result<()> {
             init_logging("warn");
             return status_command();
         }
+        Some("control-token") => {
+            init_logging("warn");
+            println!("{}", control::load_or_create_token()?);
+            return Ok(());
+        }
         Some("link") => {
             init_logging("warn,async_nats=error");
             return link_command(&args[2..]).await;
@@ -88,6 +96,12 @@ async fn main() -> anyhow::Result<()> {
             .filter(|s| !s.trim().is_empty()),
         share_hardware: env_flag("APN_SHARE_HARDWARE"),
         capabilities: Capabilities::ALL,
+        control_addr: env::var(control::ENV_CONTROL_ADDR)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse())
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{}: {}", control::ENV_CONTROL_ADDR, e))?,
     };
 
     let value = |args: &[String], i: usize| -> anyhow::Result<String> {
@@ -123,6 +137,12 @@ async fn main() -> anyhow::Result<()> {
             "--share-hardware" => {
                 opts.share_hardware = true;
                 i += 1;
+            }
+            "--control" => {
+                opts.control_addr = Some(value(&args, i)?.parse().map_err(|e| {
+                    anyhow::anyhow!("--control needs an address like 127.0.0.1:7345 ({})", e)
+                })?);
+                i += 2;
             }
             "--capabilities" => {
                 opts.capabilities =
@@ -224,6 +244,15 @@ async fn run(opts: RunOptions) -> anyhow::Result<()> {
     let mut link_sub = relay.subscribe(&link_subject).await?;
     let mut link_replay = link::ReplayGuard::default();
     tracing::info!("Link inbox: {}", link_subject);
+
+    if let Some(addr) = opts.control_addr {
+        let (id, r) = (identity.clone(), relay.clone_for_listener());
+        tokio::spawn(async move {
+            if let Err(e) = control::serve(addr, id, r).await {
+                tracing::error!("Control API stopped: {:#}", e);
+            }
+        });
+    }
 
     let mut ticker = tokio::time::interval(Duration::from_secs(opts.heartbeat_interval));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -736,6 +765,8 @@ fn print_help() {
     println!("  --share-hardware             Also send hostname and hardware details");
     println!("                               (off by default; also APN_SHARE_HARDWARE=1)");
     println!("  --no-heartbeat               Announce once, send no heartbeats");
+    println!("  --control <ADDR>             Local control API, e.g. 127.0.0.1:7345");
+    println!("                               (also APN_CONTROL_ADDR; token: apn_node control-token)");
     println!("  -V, --version                Show the version");
     println!("  -h, --help                   Show this help\n");
     println!("Environment:");

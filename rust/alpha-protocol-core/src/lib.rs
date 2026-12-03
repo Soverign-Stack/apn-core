@@ -22,6 +22,7 @@
 //! ```
 
 pub mod claim;
+pub mod control;
 pub mod crypto;
 pub mod economics;
 pub mod heartbeat;
