@@ -150,6 +150,22 @@ impl NodeIdentity {
     pub fn short_id(&self) -> String {
         format!("apn_{}", &self.address[2..10])
     }
+
+    /// Static X25519 secret for the encrypted node link, derived from the
+    /// Ed25519 signing key (the standard Ed25519 -> X25519 conversion), so a
+    /// node needs no second key and the link key is recovered with the phrase.
+    pub fn x25519_secret(&self) -> x25519_dalek::StaticSecret {
+        x25519_dalek::StaticSecret::from(self.signing_key.to_scalar_bytes())
+    }
+}
+
+/// The X25519 public key that matches an Ed25519 public key
+/// (see [`NodeIdentity::x25519_secret`]).
+pub fn x25519_public_from_ed25519(public_key: &[u8; 32]) -> Result<x25519_dalek::PublicKey> {
+    let key = VerifyingKey::from_bytes(public_key).context("Invalid public key")?;
+    Ok(x25519_dalek::PublicKey::from(
+        key.to_montgomery().to_bytes(),
+    ))
 }
 
 /// Helper to get bytes from verifying key

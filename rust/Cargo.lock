@@ -67,6 +67,7 @@ dependencies = [
  "ed25519-dalek",
  "futures",
  "hex",
+ "hkdf",
  "hostname",
  "libp2p",
  "num_cpus",

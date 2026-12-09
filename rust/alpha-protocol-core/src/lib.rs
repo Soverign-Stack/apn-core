@@ -22,14 +22,16 @@
 //! ```
 
 pub mod claim;
+pub mod control;
 pub mod crypto;
 pub mod economics;
 pub mod heartbeat;
-pub mod models;
 pub mod identity;
 pub mod identity_storage;
+pub mod link;
 pub mod mesh;
 pub mod mining;
+pub mod models;
 pub mod node;
 pub mod relay;
 pub mod resources;
