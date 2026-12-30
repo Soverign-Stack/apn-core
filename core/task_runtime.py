@@ -254,7 +254,12 @@ class TaskRuntime:
 
     def _build_agent_command(self, agent: str, params: dict, input_path: Optional[str]) -> Optional[list]:
         """Build the command to execute an agent"""
-        cmd_name = AGENT_COMMANDS.get(agent, agent)
+        # Only named agents may run: an unknown name used to fall through and be
+        # executed as a program name taken straight from the network message.
+        if agent not in AGENT_COMMANDS:
+            logger.warning(f"Refused task for unknown agent {agent!r}")
+            return None
+        cmd_name = AGENT_COMMANDS[agent]
 
         # Base command
         cmd = [cmd_name]
