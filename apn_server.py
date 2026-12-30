@@ -11,6 +11,7 @@ Version: 3.0.0
 """
 
 import asyncio
+import os
 import hashlib
 import json
 import platform
@@ -306,16 +307,22 @@ async def lifespan(app: FastAPI):
     # Start peer listener (subscribes to apn.heartbeat to track peers)
     asyncio.create_task(_start_peer_listener())
 
-    # Start task runtime (receives tasks from Pythia via NATS)
-    try:
-        await start_task_runtime(
-            nats_url=settings.nats_relay,
-            node_id=node_id,
-            wallet_address=payment_address,
-        )
-        logger.info("Task runtime started - ready to execute agents!")
-    except Exception as e:
-        logger.error(f"Failed to start task runtime: {e}")
+    # Legacy task runtime: OFF by default (security, 2026-12-30). It executed agent
+    # commands for any message on apn.tasks.* with no sender authentication, so on an
+    # open relay anyone able to publish could run programs on this host. Enable only on
+    # a private relay you control, by setting APN_ENABLE_LEGACY_TASK_RUNTIME=1.
+    if os.environ.get("APN_ENABLE_LEGACY_TASK_RUNTIME") != "1":
+        logger.info("Legacy task runtime disabled (set APN_ENABLE_LEGACY_TASK_RUNTIME=1 on a private relay to enable)")
+    else:
+        try:
+            await start_task_runtime(
+                nats_url=settings.nats_relay,
+                node_id=node_id,
+                wallet_address=payment_address,
+            )
+            logger.warning("Legacy task runtime ENABLED: only run this on a private, authenticated relay")
+        except Exception as e:
+            logger.error(f"Failed to start task runtime: {e}")
 
     # Start file transfer service (P2P file transfers via NATS)
     try:
